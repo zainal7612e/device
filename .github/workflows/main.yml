@@ -39,7 +39,7 @@ jobs:
         run: |
           echo "Memeriksa dan mengaktifkan KVM..."
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpu-checker adb curl wget python3
+          sudo apt-get install -y -qq cpu-checker curl wget python3
           
           # Berikan izin akses penuh ke /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -61,6 +61,7 @@ jobs:
             --device /dev/kvm \
             --device /dev/net/tun \
             -p 6080:6080 \
+            -p 5554:5554 \
             -p 5555:5555 \
             -e EMULATOR_DEVICE="${{ github.event.inputs.device_model }}" \
             -e WEB_VNC=true \
@@ -69,21 +70,29 @@ jobs:
 
       - name: Tunggu Sistem Android Selesai Booting
         run: |
-          echo "Menunggu sistem Android selesai booting..."
-          sleep 15
+          echo "Menunggu sistem Android selesai booting (biasanya butuh 2-3 menit)..."
+          echo "Jangan khawatir jika di awal tampilan web masih berupa logo wallpaper DOCKER ANDROID."
+          echo "Jendela layar HP akan otomatis muncul di atas wallpaper begitu booting selesai."
           
-          adb connect localhost:5555 || true
+          sleep 20
           
-          BOOT_DONE=""
-          for i in {1..40}; do
-            BOOT_DONE=$(adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')
-            if [ "$BOOT_DONE" = "1" ]; then
-              echo "Android selesai booting sempurna!"
+          READY=false
+          for i in {1..60}; do
+            STATUS=$(docker exec android-device cat /home/androidusr/device_status 2>/dev/null || docker exec android-device cat device_status 2>/dev/null || echo "STARTING")
+            echo "[$i/60] Status Android: $STATUS ..."
+            
+            if [ "$STATUS" = "READY" ]; then
+              echo "Android Emulator SUDAH SELESAI BOOTING DAN SIAP!"
+              READY=true
               break
             fi
-            echo "Menunggu Android booting... ($i/40)"
             sleep 5
           done
+          
+          if [ "$READY" = "false" ]; then
+            echo "Peringatan: Emulator masih proses startup, memeriksa log container..."
+            docker logs --tail 20 android-device || true
+          fi
 
       - name: Unduh & Pasang Paket APK (10+ VPN Gratis, Browsers & Google Play)
         run: |
@@ -175,14 +184,22 @@ jobs:
           fi
 
           echo "=========================================================="
-          echo "Memasang semua file APK ke sistem Android..."
+          echo "Menyalin APK ke dalam container Android..."
           echo "=========================================================="
-          for apk in *.apk; do
-            if [ -f "$apk" ] && [ -s "$apk" ]; then
-              echo "Memasang: $apk ..."
-              adb -s localhost:5555 install -r "$apk" || echo "Gagal memasang $apk (lewati)"
-            fi
-          done
+          docker cp /tmp/apks android-device:/tmp/apks
+
+          echo "=========================================================="
+          echo "Memasang semua file APK via ADB internal container..."
+          echo "=========================================================="
+          docker exec android-device bash -c '
+            cd /tmp/apks
+            for apk in *.apk; do
+              if [ -f "$apk" ] && [ -s "$apk" ]; then
+                echo "Memasang: $apk ..."
+                adb install -r "$apk" || echo "Gagal memasang $apk (lewati)"
+              fi
+            done
+          '
           echo "Selesai memasang APK!"
 
       - name: Install & Jalankan Cloudflare Quick Tunnel
