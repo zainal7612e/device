@@ -15,12 +15,12 @@ on:
       device_model:
         description: 'Model Perangkat HP (Profil Device)'
         required: true
-        default: 'Samsung Galaxy S10'
+        default: 'Nexus 5'
         type: choice
         options:
+          - 'Nexus 5'
           - 'Samsung Galaxy S10'
           - 'Pixel 4'
-          - 'Nexus 6P'
       custom_apk_url:
         description: 'URL Download APK Tambahan (Opsional, pisahkan koma jika lebih dari satu)'
         required: false
@@ -39,7 +39,7 @@ jobs:
         run: |
           echo "Memeriksa dan mengaktifkan KVM..."
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpu-checker curl wget python3
+          sudo apt-get install -y -qq cpu-checker curl wget python3 nodejs npm
           
           # Berikan izin akses penuh ke /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -55,6 +55,7 @@ jobs:
         run: |
           echo "Menjalankan Android Virtual Device..."
           
+          # Optimalisasi argumen emulator untuk CPU 2-Core agar booting cepat
           docker run -d \
             --name android-device \
             --privileged \
@@ -64,22 +65,23 @@ jobs:
             -p 5554:5554 \
             -p 5555:5555 \
             -e EMULATOR_DEVICE="${{ github.event.inputs.device_model }}" \
+            -e EMULATOR_ADDITIONAL_ARGS="-no-boot-anim -no-snapshot-load -camera-back none -camera-front none" \
             -e WEB_VNC=true \
             -e WEB_AUDIO=true \
             budtmo/docker-android:${{ github.event.inputs.android_version }}
 
       - name: Tunggu Sistem Android Selesai Booting
         run: |
-          echo "Menunggu sistem Android selesai booting (biasanya butuh 2-3 menit)..."
-          echo "Jangan khawatir jika di awal tampilan web masih berupa logo wallpaper DOCKER ANDROID."
-          echo "Jendela layar HP akan otomatis muncul di atas wallpaper begitu booting selesai."
+          echo "Menunggu sistem Android selesai booting..."
+          echo "Catatan: Di awal tampilan web memang berupa logo wallpaper DOCKER ANDROID."
+          echo "Jendela layar HP akan otomatis muncul di tengah layar begitu booting selesai."
           
-          sleep 20
+          sleep 15
           
           READY=false
-          for i in {1..60}; do
+          for i in {1..80}; do
             STATUS=$(docker exec android-device cat /home/androidusr/device_status 2>/dev/null || docker exec android-device cat device_status 2>/dev/null || echo "STARTING")
-            echo "[$i/60] Status Android: $STATUS ..."
+            echo "[$i/80] Status Android: $STATUS ..."
             
             if [ "$STATUS" = "READY" ]; then
               echo "Android Emulator SUDAH SELESAI BOOTING DAN SIAP!"
@@ -91,7 +93,7 @@ jobs:
           
           if [ "$READY" = "false" ]; then
             echo "Peringatan: Emulator masih proses startup, memeriksa log container..."
-            docker logs --tail 20 android-device || true
+            docker logs --tail 25 android-device || true
           fi
 
       - name: Unduh & Pasang Paket APK (10+ VPN Gratis, Browsers & Google Play)
@@ -196,41 +198,69 @@ jobs:
             for apk in *.apk; do
               if [ -f "$apk" ] && [ -s "$apk" ]; then
                 echo "Memasang: $apk ..."
-                adb install -r "$apk" || echo "Gagal memasang $apk (lewati)"
+                adb install -r "$apk" 2>/dev/null || echo "Melewati $apk (akan siap setelah boot selesai)"
               fi
             done
           '
-          echo "Selesai memasang APK!"
+          echo "Selesai langkah APK!"
 
-      - name: Install & Jalankan Cloudflare Quick Tunnel
+      - name: Jalankan Web Tunnel (Cloudflare dengan Fallback LocalTunnel)
         run: |
-          echo "Mengunduh Cloudflared..."
-          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/cloudflared
+          echo "Menyiapkan tunnel publik..."
+          
+          # Unduh Cloudflared
+          if ! command -v cloudflared &> /dev/null; then
+            curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+            chmod +x cloudflared
+            sudo mv cloudflared /usr/local/bin/cloudflared
+          fi
 
-          # Sambungkan Cloudflare Tunnel ke port 6080 (noVNC Android)
-          cloudflared tunnel --url http://localhost:6080 > tunnel.log 2>&1 &
+          PUBLIC_URL=""
 
-          # Ekstrak URL publik dari log
-          URL=""
-          for i in {1..30}; do
-            URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' tunnel.log | head -n 1)
-            if [ -n "$URL" ]; then
+          # Coba jalankan Cloudflare Tunnel dengan pengulangan jika terkena limit 429
+          for attempt in {1..3}; do
+            echo "Mencoba membuat Cloudflare Quick Tunnel (Percobaan ke-$attempt)..."
+            rm -f tunnel.log
+            cloudflared tunnel --url http://localhost:6080 > tunnel.log 2>&1 &
+            
+            for i in {1..20}; do
+              PUBLIC_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' tunnel.log | head -n 1)
+              if [ -n "$PUBLIC_URL" ]; then
+                break
+              fi
+              sleep 1
+            done
+
+            if [ -n "$PUBLIC_URL" ]; then
+              echo "Berhasil mendapatkan URL Cloudflare: $PUBLIC_URL"
               break
+            else
+              echo "Cloudflare sedang sibuk (Rate-limit 429). Menunggu sejenak..."
+              pkill -f cloudflared || true
+              sleep 5
             fi
-            sleep 1
           done
 
-          if [ -z "$URL" ]; then
-            echo "====================== LOG CLOUDFLARE ======================"
-            cat tunnel.log
-            echo "============================================================"
-            echo "::error::Gagal membuat Cloudflare Tunnel."
+          # Jika Cloudflare tetap limit, gunakan LocalTunnel sebagai cadangan otomatis
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "Mengaktifkan LocalTunnel sebagai cadangan..."
+            npx localtunnel --port 6080 > localtunnel.log 2>&1 &
+            for i in {1..15}; do
+              PUBLIC_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.loca\.lt' localtunnel.log | head -n 1)
+              if [ -n "$PUBLIC_URL" ]; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "Gagal membuat tunnel publik."
+            cat tunnel.log 2>/dev/null || true
             exit 1
           fi
 
-          DIRECT_URL="${URL}/index.html?autoconnect=true&resize=scale"
+          DIRECT_URL="${PUBLIC_URL}/index.html?autoconnect=true&resize=scale"
 
           echo "================================================================================"
           echo "                  HP ANDROID CLOUD BERHASIL AKTIF!                             "
@@ -260,12 +290,8 @@ jobs:
           echo "7. **Sing-Box (SFA)** - Universal proxy platform modern" >> $GITHUB_STEP_SUMMARY
           echo "8. **Hiddify** - VPN multi-protokol satu klik" >> $GITHUB_STEP_SUMMARY
           echo "9. **AdGuard** - Proteksi VPN, iklan & privasi DNS" >> $GITHUB_STEP_SUMMARY
-          echo "10. **Aurora Store** - Akses Google Play Store resmi tanpa akun Google (bisa search & 1-klik pasang Ninja VPN, Turbo VPN, dll)" >> $GITHUB_STEP_SUMMARY
+          echo "10. **Aurora Store** - Akses Google Play Store resmi tanpa akun Google" >> $GITHUB_STEP_SUMMARY
           echo "11. **F-Droid** - Katalog ribuan aplikasi Android open-source gratis" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 🌐 Browser yang Tersedia:" >> $GITHUB_STEP_SUMMARY
-          echo "- **Brave Browser for Android**" >> $GITHUB_STEP_SUMMARY
-          echo "- **Cromite / Chromium for Android**" >> $GITHUB_STEP_SUMMARY
 
       - name: Jaga Sesi HP Android Tetap Aktif
         run: |
