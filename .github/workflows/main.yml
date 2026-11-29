@@ -1,302 +1,155 @@
-name: Cloud Android Device (noVNC + Cloudflare)
+name: Cloud Android Device (macOS Apple Silicon + Scrcpy Web)
 
 on:
   workflow_dispatch:
     inputs:
-      android_version:
-        description: 'Versi Android Emulator'
+      api_level:
+        description: 'Versi Android SDK / API Level'
         required: true
-        default: 'emulator_11.0'
+        default: '34'
         type: choice
         options:
-          - 'emulator_11.0'
-          - 'emulator_12.0'
-          - 'emulator_13.0'
-      device_model:
-        description: 'Model Perangkat HP (Profil Device)'
+          - '34'
+          - '33'
+          - '31'
+      device_profile:
+        description: 'Profil Device HP (Model Layar)'
         required: true
-        default: 'Nexus 5'
+        default: 'pixel_6'
         type: choice
         options:
+          - 'pixel_6'
+          - 'pixel_4'
           - 'Nexus 5'
-          - 'Samsung Galaxy S10'
-          - 'Pixel 4'
       custom_apk_url:
         description: 'URL Download APK Tambahan (Opsional, pisahkan koma jika lebih dari satu)'
         required: false
         default: ''
 
 jobs:
-  android_device:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360 # Batas maksimal GitHub Actions (6 jam)
+  android_cloud_phone:
+    runs-on: macos-latest
+    timeout-minutes: 360 # Maksimal 6 jam per sesi GitHub Actions
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Konfigurasi Akselerasi Hardware (KVM)
-        run: |
-          echo "Memeriksa dan mengaktifkan KVM..."
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cpu-checker curl wget python3 nodejs npm
-          
-          # Berikan izin akses penuh ke /dev/kvm
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo chmod 666 /dev/kvm || true
-          
-          # Pastikan modul TUN aktif untuk VPN Android
-          sudo modprobe tun || true
-          sudo chmod 666 /dev/net/tun || true
+      - name: Konfigurasi Java SDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
 
-      - name: Jalankan Container Android (Docker-Android)
+      - name: Siapkan Cloudflare Tunnel & Web Streamer
         run: |
-          echo "Menjalankan Android Virtual Device..."
+          echo "=== 1. Mengunduh & Memasang Cloudflare Tunnel ==="
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            CF_TAR="cloudflared-darwin-arm64.tgz"
+          else
+            CF_TAR="cloudflared-darwin-amd64.tgz"
+          fi
           
-          # Optimalisasi argumen emulator untuk CPU 2-Core agar booting cepat
-          docker run -d \
-            --name android-device \
-            --privileged \
-            --device /dev/kvm \
-            --device /dev/net/tun \
-            -p 6080:6080 \
-            -p 5554:5554 \
-            -p 5555:5555 \
-            -e EMULATOR_DEVICE="${{ github.event.inputs.device_model }}" \
-            -e EMULATOR_ADDITIONAL_ARGS="-no-boot-anim -no-snapshot-load -camera-back none -camera-front none" \
-            -e WEB_VNC=true \
-            -e WEB_AUDIO=true \
-            budtmo/docker-android:${{ github.event.inputs.android_version }}
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/$CF_TAR" -o "$CF_TAR"
+          tar -xzf "$CF_TAR"
+          sudo mv cloudflared /usr/local/bin/cloudflared
+          sudo chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
 
-      - name: Tunggu Sistem Android Selesai Booting
-        run: |
-          echo "Menunggu sistem Android selesai booting..."
-          echo "Catatan: Di awal tampilan web memang berupa logo wallpaper DOCKER ANDROID."
-          echo "Jendela layar HP akan otomatis muncul di tengah layar begitu booting selesai."
+          echo "=== 2. Memasang Tango Scrcpy Web & LocalTunnel ==="
+          npm install -g tango-mirror localtunnel
           
-          sleep 15
-          
-          READY=false
-          for i in {1..80}; do
-            STATUS=$(docker exec android-device cat /home/androidusr/device_status 2>/dev/null || docker exec android-device cat device_status 2>/dev/null || echo "STARTING")
-            echo "[$i/80] Status Android: $STATUS ..."
+          echo "Persiapan host selesai!"
+
+      - name: Jalankan Emulator Android & Layar Web Streaming
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ github.event.inputs.api_level || '34' }}
+          target: google_apis
+          arch: arm64-v8a
+          profile: ${{ github.event.inputs.device_profile || 'pixel_6' }}
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 8192M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none -no-snapshot-save
+          disable-animations: true
+          script: |
+            echo "================================================================================"
+            echo "           EMULATOR ANDROID SUDAH BERHASIL MENYALA & SELESAI BOOTING!           "
+            echo "================================================================================"
             
-            if [ "$STATUS" = "READY" ]; then
-              echo "Android Emulator SUDAH SELESAI BOOTING DAN SIAP!"
-              READY=true
-              break
-            fi
+            # Verifikasi status ADB
+            adb devices
+            adb shell getprop ro.build.version.release
+            echo "Versi Android terdeteksi aktif!"
+            
+            # 1. Jalankan Tango Scrcpy Web Streamer pada port 8010
+            echo "Menjalankan Scrcpy Web Server (Tango Mirror)..."
+            nohup tango-mirror --shell --port 8010 > tango.log 2>&1 &
+            sleep 6
+            cat tango.log || true
+
+            # 2. Jalankan Cloudflare Quick Tunnel ke port 8010
+            echo "Membuat Cloudflare Quick Tunnel..."
+            rm -f cloudflare.log
+            nohup cloudflared tunnel --url http://localhost:8010 > cloudflare.log 2>&1 &
+            sleep 8
+
+            CF_URL=""
+            for attempt in {1..12}; do
+              CF_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.trycloudflare.com' cloudflare.log | head -n 1 || true)
+              if [ -n "$CF_URL" ]; then
+                break
+              fi
+              echo "Menunggu URL Cloudflare (percobaan $attempt/12)..."
+              sleep 3
+            done
+
+            # 3. Jalankan LocalTunnel sebagai cadangan
+            echo "Membuat LocalTunnel Cadangan..."
+            rm -f localtunnel.log
+            nohup localtunnel --port 8010 > localtunnel.log 2>&1 &
             sleep 5
-          done
-          
-          if [ "$READY" = "false" ]; then
-            echo "Peringatan: Emulator masih proses startup, memeriksa log container..."
-            docker logs --tail 25 android-device || true
-          fi
+            LT_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.loca.lt' localtunnel.log | head -n 1 || true)
 
-      - name: Unduh & Pasang Paket APK (10+ VPN Gratis, Browsers & Google Play)
-        run: |
-          mkdir -p /tmp/apks
-          cd /tmp/apks
+            # 4. Unduh & Pasang 14+ Paket APK (Browsers, App Store, 10+ VPN Gratis)
+            echo "Memasang aplikasi ke sistem Android..."
+            export CUSTOM_APK_URL="${{ github.event.inputs.custom_apk_url }}"
+            python3 scripts/install_android_apks.py
 
-          echo "=========================================================="
-          echo "Menyiapkan script pengunduh APK..."
-          echo "=========================================================="
-
-          cat << 'EOF' > get_apks.py
-          import urllib.request, json, os
-
-          headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 10)'}
-
-          def download_file(url, filename):
-              try:
-                  print(f'Mengunduh {filename} dari {url}...')
-                  req = urllib.request.Request(url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=30) as resp, open(filename, 'wb') as f:
-                      f.write(resp.read())
-                  print(f'-> Berhasil: {filename} ({os.path.getsize(filename)} bytes)')
-              except Exception as e:
-                  print(f'-> Gagal mengunduh {filename}: {e}')
-
-          # 1. Unduh APK dari GitHub Releases (Otomatis versi terbaru)
-          github_repos = [
-              ('ProtonVPN.apk', 'ProtonVPN/android-app'),
-              ('V2RayNG.apk', '2dust/v2rayNG'),
-              ('Tailscale.apk', 'tailscale/tailscale-android'),
-              ('NekoBox.apk', 'MatsuriDayo/NekoBoxForAndroid'),
-              ('ClashMeta.apk', 'MetaCubeX/ClashMetaForAndroid'),
-              ('SingBox.apk', 'SagerNet/sing-box'),
-              ('Hiddify.apk', 'hiddify/hiddify-app'),
-              ('Adguard.apk', 'AdguardTeam/AdguardForAndroid'),
-              ('BraveBrowser.apk', 'brave/brave-browser')
-          ]
-
-          for filename, repo in github_repos:
-              try:
-                  api_url = f'https://api.github.com/repos/{repo}/releases/latest'
-                  req = urllib.request.Request(api_url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=10) as r:
-                      data = json.load(r)
-                      apks = [a['browser_download_url'] for a in data.get('assets', []) if a['name'].endswith('.apk')]
-                      if apks:
-                          target_url = apks[0]
-                          for a in apks:
-                              if 'universal' in a.lower() or 'direct' in a.lower():
-                                  target_url = a
-                                  break
-                          download_file(target_url, filename)
-              except Exception as e:
-                  print(f'Error API {repo}: {e}')
-
-          # 2. Unduh APK langsung dari CDN & F-Droid
-          direct_downloads = {
-              'OpenVPN.apk': 'https://f-droid.org/repo/de.blinkt.openvpn_195.apk',
-              'FDroid.apk': 'https://f-droid.org/F-Droid.apk',
-              'AuroraStore.apk': 'https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v4.6.1/downloads/AuroraStore_4.6.1.apk',
-              'CromiteBrowser.apk': 'https://github.com/uazo/cromite/releases/download/v132.0.6834.83-84090b8ab9602506e7884db4a808f9f041ffce42/ChromePublic64.apk'
-          }
-
-          for filename, url in direct_downloads.items():
-              download_file(url, filename)
-          EOF
-
-          python3 get_apks.py
-
-          # 3. Pasang APK dari folder repo lokal jika ada (misal folder ./apks/ninja_vpn.apk)
-          if [ -d "$GITHUB_WORKSPACE/apks" ]; then
-            echo "Menyalin APK dari folder apks/ repositori..."
-            cp -f $GITHUB_WORKSPACE/apks/*.apk /tmp/apks/ 2>/dev/null || true
-          fi
-
-          # 4. Unduh APK kustom jika user memasukkan link di input workflow
-          CUSTOM_URLS="${{ github.event.inputs.custom_apk_url }}"
-          if [ -n "$CUSTOM_URLS" ]; then
-            IFS=',' read -ra ADDR <<< "$CUSTOM_URLS"
-            IDX=1
-            for URL in "${ADDR[@]}"; do
-              CLEAN_URL=$(echo "$URL" | xargs)
-              if [ -n "$CLEAN_URL" ]; then
-                echo "Mengunduh APK kustom: $CLEAN_URL"
-                curl -sL "$CLEAN_URL" -o "custom_app_${IDX}.apk" || true
-                IDX=$((IDX + 1))
-              fi
-            done
-          fi
-
-          echo "=========================================================="
-          echo "Menyalin APK ke dalam container Android..."
-          echo "=========================================================="
-          docker cp /tmp/apks android-device:/tmp/apks
-
-          echo "=========================================================="
-          echo "Memasang semua file APK via ADB internal container..."
-          echo "=========================================================="
-          docker exec android-device bash -c '
-            cd /tmp/apks
-            for apk in *.apk; do
-              if [ -f "$apk" ] && [ -s "$apk" ]; then
-                echo "Memasang: $apk ..."
-                adb install -r "$apk" 2>/dev/null || echo "Melewati $apk (akan siap setelah boot selesai)"
-              fi
-            done
-          '
-          echo "Selesai langkah APK!"
-
-      - name: Jalankan Web Tunnel (Cloudflare dengan Fallback LocalTunnel)
-        run: |
-          echo "Menyiapkan tunnel publik..."
-          
-          # Unduh Cloudflared
-          if ! command -v cloudflared &> /dev/null; then
-            curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
-            chmod +x cloudflared
-            sudo mv cloudflared /usr/local/bin/cloudflared
-          fi
-
-          PUBLIC_URL=""
-
-          # Coba jalankan Cloudflare Tunnel dengan pengulangan jika terkena limit 429
-          for attempt in {1..3}; do
-            echo "Mencoba membuat Cloudflare Quick Tunnel (Percobaan ke-$attempt)..."
-            rm -f tunnel.log
-            cloudflared tunnel --url http://localhost:6080 > tunnel.log 2>&1 &
-            
-            for i in {1..20}; do
-              PUBLIC_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' tunnel.log | head -n 1)
-              if [ -n "$PUBLIC_URL" ]; then
-                break
-              fi
-              sleep 1
-            done
-
-            if [ -n "$PUBLIC_URL" ]; then
-              echo "Berhasil mendapatkan URL Cloudflare: $PUBLIC_URL"
-              break
-            else
-              echo "Cloudflare sedang sibuk (Rate-limit 429). Menunggu sejenak..."
-              pkill -f cloudflared || true
-              sleep 5
+            # 5. Tampilkan Banner Informasi Akses
+            echo ""
+            echo "================================================================================"
+            echo "             HP ANDROID CLOUD BERHASIL AKTIF & SIAP DIGUNAKAN!                  "
+            echo "================================================================================"
+            echo "Buka salah satu link di bawah ini di browser komputer / HP Anda:"
+            echo ""
+            if [ -n "$CF_URL" ]; then
+              echo "📱 [LINK UTAMA] Cloudflare Tunnel:"
+              echo "👉 $CF_URL"
+              echo ""
             fi
-          done
+            if [ -n "$LT_URL" ]; then
+              echo "📱 [LINK CADANGAN] LocalTunnel:"
+              echo "👉 $LT_URL"
+              echo ""
+            fi
+            echo "📱 [LOG KONEKSI TANGO / SCRCPY]:"
+            cat tango.log | grep -E 'http|https|tango' || true
+            echo "================================================================================"
+            echo "Catatan Penggunaan:"
+            echo "- Klik / Tarik mouse pada layar untuk simulasi sentuhan (touch)."
+            echo "- Ketik teks keyboard untuk mengisi form / pencarian."
+            echo "- Buka Aurora Store untuk mengunduh aplikasi Android apa pun dari Google Play."
+            echo "- Tersedia 10+ VPN gratis siap connect (Proton, V2RayNG, WARP, Psiphon, dll)."
+            echo "================================================================================"
+            echo ""
 
-          # Jika Cloudflare tetap limit, gunakan LocalTunnel sebagai cadangan otomatis
-          if [ -z "$PUBLIC_URL" ]; then
-            echo "Mengaktifkan LocalTunnel sebagai cadangan..."
-            npx localtunnel --port 6080 > localtunnel.log 2>&1 &
-            for i in {1..15}; do
-              PUBLIC_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.loca\.lt' localtunnel.log | head -n 1)
-              if [ -n "$PUBLIC_URL" ]; then
-                break
-              fi
-              sleep 1
+            # 6. Keep-Alive Loop hingga 6 Jam (21600 detik)
+            echo "Sesi sedang berlangsung... Menjaga runner tetap aktif."
+            for ((sec=1; sec<=360; sec++)); do
+              sleep 60
+              echo "[Sesi Berjalan: $((sec)) menit / 360 menit] - Android Emulator Aktif Normal"
+              adb get-state > /dev/null 2>&1 || true
             done
-          fi
-
-          if [ -z "$PUBLIC_URL" ]; then
-            echo "Gagal membuat tunnel publik."
-            cat tunnel.log 2>/dev/null || true
-            exit 1
-          fi
-
-          DIRECT_URL="${PUBLIC_URL}/index.html?autoconnect=true&resize=scale"
-
-          echo "================================================================================"
-          echo "                  HP ANDROID CLOUD BERHASIL AKTIF!                             "
-          echo "================================================================================"
-          echo "Buka link di bawah ini di browser (Chrome / Edge / Firefox / Safari):"
-          echo ""
-          echo "📱 URL Layar HP Android (Auto Connect):"
-          echo "$DIRECT_URL"
-          echo ""
-          echo "================================================================================"
-
-          # Tampilkan link di GitHub Actions Summary agar bisa langsung diklik
-          echo "## 📱 HP Android Virtual Siap Digunakan!" >> $GITHUB_STEP_SUMMARY
-          echo "Klik link di bawah ini untuk membuka dan mengontrol HP Android langsung dari browser:" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **👉 [KLIK DI SINI UNTUK BUKA LAYAR HP ANDROID]($DIRECT_URL)**" >> $GITHUB_STEP_SUMMARY
-          echo "- **Model Device:** \`${{ github.event.inputs.device_model }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Versi Android:** \`${{ github.event.inputs.android_version }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 🛡️ Daftar 10+ APK VPN Gratis yang Sudah Terpasang:" >> $GITHUB_STEP_SUMMARY
-          echo "1. **Proton VPN** - VPN gratis unlimited bandwidth tanpa log" >> $GITHUB_STEP_SUMMARY
-          echo "2. **OpenVPN for Android** - Client OpenVPN resmi gratis" >> $GITHUB_STEP_SUMMARY
-          echo "3. **Tailscale VPN** - Mesh VPN cepat berbasis WireGuard" >> $GITHUB_STEP_SUMMARY
-          echo "4. **V2RayNG** - Proxy & VPN serbaguna (VMess, VLESS, Shadowsocks)" >> $GITHUB_STEP_SUMMARY
-          echo "5. **NekoBox for Android** - Multi-protocol proxy client siap pakai" >> $GITHUB_STEP_SUMMARY
-          echo "6. **ClashMeta (CMFA)** - Rule-based proxy & VPN otomatis" >> $GITHUB_STEP_SUMMARY
-          echo "7. **Sing-Box (SFA)** - Universal proxy platform modern" >> $GITHUB_STEP_SUMMARY
-          echo "8. **Hiddify** - VPN multi-protokol satu klik" >> $GITHUB_STEP_SUMMARY
-          echo "9. **AdGuard** - Proteksi VPN, iklan & privasi DNS" >> $GITHUB_STEP_SUMMARY
-          echo "10. **Aurora Store** - Akses Google Play Store resmi tanpa akun Google" >> $GITHUB_STEP_SUMMARY
-          echo "11. **F-Droid** - Katalog ribuan aplikasi Android open-source gratis" >> $GITHUB_STEP_SUMMARY
-
-      - name: Jaga Sesi HP Android Tetap Aktif
-        run: |
-          echo "HP Android sedang aktif berjalan di cloud. Runner akan tetap hidup hingga 6 jam..."
-          for i in $(seq 1 70); do
-            sleep 300
-            echo "Sesi aktif: sudah berjalan selama $((i * 5)) menit..."
-          done
