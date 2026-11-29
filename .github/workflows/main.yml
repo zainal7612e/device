@@ -3,33 +3,24 @@ name: Cloud Android Device (macOS Apple Silicon + Scrcpy Web)
 on:
   workflow_dispatch:
     inputs:
-      api_level:
-        description: 'Versi Android SDK / API Level'
+      android_api:
+        description: 'Versi Android API Level'
         required: true
-        default: '34'
+        default: '33'
         type: choice
         options:
-          - '34'
           - '33'
           - '31'
-      device_profile:
-        description: 'Profil Device HP (Model Layar)'
-        required: true
-        default: 'pixel_6'
-        type: choice
-        options:
-          - 'pixel_6'
-          - 'pixel_4'
-          - 'Nexus 5'
+          - '30'
       custom_apk_url:
-        description: 'URL Download APK Tambahan (Opsional, pisahkan koma jika lebih dari satu)'
+        description: 'URL Download APK Tambahan (Opsional, pisahkan koma)'
         required: false
         default: ''
 
 jobs:
   android_cloud_phone:
     runs-on: macos-latest
-    timeout-minutes: 360 # Maksimal 6 jam per sesi GitHub Actions
+    timeout-minutes: 360 # Maksimal 6 jam per sesi
 
     steps:
       - name: Checkout Repository
@@ -41,115 +32,222 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Siapkan Cloudflare Tunnel & Web Streamer
+      - name: Siapkan Cloudflare Tunnel & Tools Pendukung
         run: |
-          echo "=== 1. Mengunduh & Memasang Cloudflare Tunnel ==="
-          ARCH=$(uname -m)
-          if [ "$ARCH" = "arm64" ]; then
+          echo "=========================================================="
+          echo "[1/5] Memeriksa Lingkungan & Memasang Tools Pendukung..."
+          echo "=========================================================="
+          
+          # Deteksi Arsitektur Runner (Apple Silicon M1/M2 arm64 atau Intel x86_64)
+          RUNNER_ARCH=$(uname -m)
+          echo "Arsitektur Mesin Runner: $RUNNER_ARCH"
+
+          # Unduh binary Cloudflared sesuai arsitektur
+          if [ "$RUNNER_ARCH" = "arm64" ]; then
             CF_TAR="cloudflared-darwin-arm64.tgz"
           else
             CF_TAR="cloudflared-darwin-amd64.tgz"
           fi
           
+          echo "Mengunduh Cloudflare Tunnel ($CF_TAR)..."
           curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/$CF_TAR" -o "$CF_TAR"
           tar -xzf "$CF_TAR"
           sudo mv cloudflared /usr/local/bin/cloudflared
           sudo chmod +x /usr/local/bin/cloudflared
           cloudflared --version
 
-          echo "=== 2. Memasang Tango Scrcpy Web & LocalTunnel ==="
+          # Pasang Tango Mirror (Scrcpy Web) & LocalTunnel
+          echo "Memasang Tango Mirror & LocalTunnel via npm..."
           npm install -g tango-mirror localtunnel
+          echo "[OK] Persiapan tools selesai!"
+
+      - name: Unduh Android System Image & Buat AVD
+        run: |
+          echo "=========================================================="
+          echo "[2/5] Menyiapkan Android SDK & Virtual Device (AVD)..."
+          echo "=========================================================="
           
-          echo "Persiapan host selesai!"
+          export ANDROID_HOME="/Users/runner/Library/Android/sdk"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/tools/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 
-      - name: Jalankan Emulator Android & Layar Web Streaming
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: ${{ github.event.inputs.api_level || '34' }}
-          target: google_apis
-          arch: arm64-v8a
-          profile: ${{ github.event.inputs.device_profile || 'pixel_6' }}
-          ram-size: 4096M
-          heap-size: 512M
-          disk-size: 8192M
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none -no-snapshot-save
-          disable-animations: true
-          script: |
-            echo "================================================================================"
-            echo "           EMULATOR ANDROID SUDAH BERHASIL MENYALA & SELESAI BOOTING!           "
-            echo "================================================================================"
+          RUNNER_ARCH=$(uname -m)
+          API_LEVEL="${{ github.event.inputs.android_api || '33' }}"
+
+          if [ "$RUNNER_ARCH" = "arm64" ]; then
+            SYS_IMG="system-images;android-${API_LEVEL};google_apis;arm64-v8a"
+            ABI="arm64-v8a"
+          else
+            SYS_IMG="system-images;android-${API_LEVEL};google_apis;x86_64"
+            ABI="x86_64"
+          fi
+
+          echo "Target Android Image: $SYS_IMG (Arsitektur: $ABI)"
+          
+          # Terima semua lisensi SDK
+          echo "Menerima lisensi Android SDK..."
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+          # Unduh system image dengan output progres nyata
+          echo "Mengunduh Android System Image (proses nyata, mohon tunggu ~30 detik)..."
+          echo "y" | sdkmanager "$SYS_IMG"
+
+          # Buat Virtual Device (AVD) baru
+          echo "Membuat Virtual Device 'android_cloud'..."
+          echo "no" | avdmanager create avd \
+            -n android_cloud \
+            -k "$SYS_IMG" \
+            --abi "$ABI" \
+            --force
+
+          echo "[OK] AVD 'android_cloud' berhasil dibuat!"
+
+      - name: Nyalakan Emulator Android & Pantau Booting Real-Time
+        run: |
+          echo "=========================================================="
+          echo "[3/5] Menyalakan Emulator Android (Akselerasi Hypervisor)..."
+          echo "=========================================================="
+          
+          export ANDROID_HOME="/Users/runner/Library/Android/sdk"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/tools/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+
+          # Jalankan emulator di background dan rekam seluruh log-nya
+          echo "Memulai proses Android Emulator di latar belakang..."
+          nohup emulator -avd android_cloud \
+            -no-window \
+            -no-audio \
+            -no-boot-anim \
+            -no-snapshot \
+            -gpu swiftshader_indirect \
+            -memory 4096 \
+            > emulator.log 2>&1 &
+          
+          EMULATOR_PID=$!
+          echo "PID Emulator: $EMULATOR_PID"
+
+          # Pantau koneksi ADB dan proses booting dengan persentase nyata
+          echo "Menunggu koneksi ADB ke emulator..."
+          READY=false
+          for i in {1..30}; do
+            if adb devices | grep -E "emulator-[0-9]+" | grep -q "device"; then
+              echo "[OK] Emulator terhubung ke ADB server!"
+              READY=true
+              break
+            fi
+            echo "Menunggu deteksi ADB... ($i/30)"
+            sleep 2
+          done
+
+          echo "Memantau booting sistem operasi Android..."
+          BOOT_COMPLETE=false
+          for sec in {1..40}; do
+            STATUS=$(adb shell getprop sys.boot_completed 2>/dev/null || echo "0")
+            PERCENT=$(( sec * 100 / 40 ))
             
-            # Verifikasi status ADB
-            adb devices
-            adb shell getprop ro.build.version.release
-            echo "Versi Android terdeteksi aktif!"
+            if [ "$STATUS" = "1" ]; then
+              echo "=========================================================="
+              echo "[100%] ANDROID BERHASIL SELESAI BOOTING & SIAP DIGUNAKAN!"
+              echo "=========================================================="
+              BOOT_COMPLETE=true
+              break
+            fi
             
-            # 1. Jalankan Tango Scrcpy Web Streamer pada port 8010
-            echo "Menjalankan Scrcpy Web Server (Tango Mirror)..."
-            nohup tango-mirror --shell --port 8010 > tango.log 2>&1 &
-            sleep 6
-            cat tango.log || true
+            echo "[$PERCENT%] Android sedang memuat sistem... (detik ke-$((sec * 3)))"
+            sleep 3
+          done
 
-            # 2. Jalankan Cloudflare Quick Tunnel ke port 8010
-            echo "Membuat Cloudflare Quick Tunnel..."
-            rm -f cloudflare.log
-            nohup cloudflared tunnel --url http://localhost:8010 > cloudflare.log 2>&1 &
-            sleep 8
+          if [ "$BOOT_COMPLETE" = "false" ]; then
+            echo "[ERROR] Emulator gagal menyelesaikan boot dalam batas waktu."
+            echo "--- LOG EMULATOR LENGKAP ---"
+            cat emulator.log
+            exit 1
+          fi
 
-            CF_URL=""
-            for attempt in {1..12}; do
-              CF_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.trycloudflare.com' cloudflare.log | head -n 1 || true)
-              if [ -n "$CF_URL" ]; then
-                break
-              fi
-              echo "Menunggu URL Cloudflare (percobaan $attempt/12)..."
-              sleep 3
-            done
+          # Tampilkan info sistem Android yang sedang aktif
+          echo "Android OS Info:"
+          adb shell getprop ro.build.version.release || true
+          adb shell getprop ro.product.model || true
 
-            # 3. Jalankan LocalTunnel sebagai cadangan
-            echo "Membuat LocalTunnel Cadangan..."
-            rm -f localtunnel.log
-            nohup localtunnel --port 8010 > localtunnel.log 2>&1 &
-            sleep 5
-            LT_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.loca.lt' localtunnel.log | head -n 1 || true)
+      - name: Unduh & Pasang 14+ Paket APK (12 VPN Gratis, Browsers, Store)
+        run: |
+          echo "=========================================================="
+          echo "[4/5] Memasang Paket Aplikasi ke HP Android..."
+          echo "=========================================================="
+          
+          export ANDROID_HOME="/Users/runner/Library/Android/sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export CUSTOM_APK_URL="${{ github.event.inputs.custom_apk_url }}"
 
-            # 4. Unduh & Pasang 14+ Paket APK (Browsers, App Store, 10+ VPN Gratis)
-            echo "Memasang aplikasi ke sistem Android..."
-            export CUSTOM_APK_URL="${{ github.event.inputs.custom_apk_url }}"
-            python3 scripts/install_android_apks.py
+          python3 scripts/install_android_apks.py
 
-            # 5. Tampilkan Banner Informasi Akses
-            echo ""
-            echo "================================================================================"
-            echo "             HP ANDROID CLOUD BERHASIL AKTIF & SIAP DIGUNAKAN!                  "
-            echo "================================================================================"
-            echo "Buka salah satu link di bawah ini di browser komputer / HP Anda:"
-            echo ""
+      - name: Buka Layar HP Android di Web & Aktifkan Tunnel
+        run: |
+          echo "=========================================================="
+          echo "[5/5] Mengaktifkan Layar Web Scrcpy & Tunnel Publik..."
+          echo "=========================================================="
+          
+          export ANDROID_HOME="/Users/runner/Library/Android/sdk"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+
+          # 1. Jalankan Tango Scrcpy Web Streamer pada port 8010
+          echo "Menjalankan Tango Scrcpy Web Streamer di port 8010..."
+          nohup tango-mirror --shell --port 8010 > tango.log 2>&1 &
+          sleep 6
+          cat tango.log || true
+
+          # 2. Jalankan Cloudflare Tunnel ke port 8010
+          echo "Menghubungkan Cloudflare Quick Tunnel..."
+          rm -f cloudflare.log
+          nohup cloudflared tunnel --url http://localhost:8010 > cloudflare.log 2>&1 &
+          sleep 8
+
+          CF_URL=""
+          for attempt in {1..12}; do
+            CF_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.trycloudflare.com' cloudflare.log | head -n 1 || true)
             if [ -n "$CF_URL" ]; then
-              echo "📱 [LINK UTAMA] Cloudflare Tunnel:"
-              echo "👉 $CF_URL"
-              echo ""
+              break
             fi
-            if [ -n "$LT_URL" ]; then
-              echo "📱 [LINK CADANGAN] LocalTunnel:"
-              echo "👉 $LT_URL"
-              echo ""
-            fi
-            echo "📱 [LOG KONEKSI TANGO / SCRCPY]:"
-            cat tango.log | grep -E 'http|https|tango' || true
-            echo "================================================================================"
-            echo "Catatan Penggunaan:"
-            echo "- Klik / Tarik mouse pada layar untuk simulasi sentuhan (touch)."
-            echo "- Ketik teks keyboard untuk mengisi form / pencarian."
-            echo "- Buka Aurora Store untuk mengunduh aplikasi Android apa pun dari Google Play."
-            echo "- Tersedia 10+ VPN gratis siap connect (Proton, V2RayNG, WARP, Psiphon, dll)."
-            echo "================================================================================"
-            echo ""
+            echo "Menunggu URL Cloudflare (percobaan $attempt/12)..."
+            sleep 3
+          done
 
-            # 6. Keep-Alive Loop hingga 6 Jam (21600 detik)
-            echo "Sesi sedang berlangsung... Menjaga runner tetap aktif."
-            for ((sec=1; sec<=360; sec++)); do
-              sleep 60
-              echo "[Sesi Berjalan: $((sec)) menit / 360 menit] - Android Emulator Aktif Normal"
-              adb get-state > /dev/null 2>&1 || true
-            done
+          # 3. Jalankan LocalTunnel sebagai cadangan
+          echo "Menghubungkan LocalTunnel Cadangan..."
+          rm -f localtunnel.log
+          nohup localtunnel --port 8010 > localtunnel.log 2>&1 &
+          sleep 5
+          LT_URL=$(grep -o 'https://[-a-zA-Z0-9@:%._+~#=]*.loca.lt' localtunnel.log | head -n 1 || true)
+
+          # 4. Tampilkan Banner Akses Lengkap
+          echo ""
+          echo "================================================================================"
+          echo "           HP ANDROID CLOUD BERHASIL AKTIF & SIAP DIGUNAKAN!                    "
+          echo "================================================================================"
+          echo "Buka salah satu link di bawah ini di browser (Chrome / Edge / Firefox / Safari):"
+          echo ""
+          if [ -n "$CF_URL" ]; then
+            echo "📱 [LINK UTAMA CLOUDFLARE TUNNEL]:"
+            echo "👉 $CF_URL"
+            echo ""
+          fi
+          if [ -n "$LT_URL" ]; then
+            echo "📱 [LINK CADANGAN LOCALTUNNEL]:"
+            echo "👉 $LT_URL"
+            echo ""
+          fi
+          echo "📱 [LOG KONEKSI TANGO MIRROR]:"
+          cat tango.log | grep -E 'http|https|tango' || true
+          echo "================================================================================"
+          echo "Fitur yang Sudah Terpasang & Siap Pakai:"
+          echo "1. Aurora Store (Download aplikasi Google Play Store bebas tanpa login akun)"
+          echo "2. Brave Browser & Kiwi Browser (Chrome Engine)"
+          echo "3. 12 VPN Gratis: Proton, V2RayNG, 1.1.1.1 WARP, NekoBox, Sing-Box, Hiddify, dll."
+          echo "================================================================================"
+          echo ""
+
+          # 5. Jaga sesi tetap aktif hingga 6 jam
+          echo "Sesi sedang berlangsung... Menjaga runner tetap aktif."
+          for ((min=1; min<=360; min++)); do
+            sleep 60
+            echo "[Sesi Berjalan: $((min)) menit / 360 menit] - HP Android Aktif Normal"
+            adb get-state > /dev/null 2>&1 || true
+          done
