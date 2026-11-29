@@ -1,0 +1,259 @@
+name: Cloud Android Device (noVNC + Cloudflare)
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_version:
+        description: 'Versi Android Emulator'
+        required: true
+        default: 'emulator_11.0'
+        type: choice
+        options:
+          - 'emulator_11.0'
+          - 'emulator_12.0'
+          - 'emulator_13.0'
+      device_model:
+        description: 'Model Perangkat HP (Profil Device)'
+        required: true
+        default: 'Samsung Galaxy S10'
+        type: choice
+        options:
+          - 'Samsung Galaxy S10'
+          - 'Pixel 4'
+          - 'Nexus 6P'
+      custom_apk_url:
+        description: 'URL Download APK Tambahan (Opsional, pisahkan koma jika lebih dari satu)'
+        required: false
+        default: ''
+
+jobs:
+  android_device:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # Batas maksimal GitHub Actions (6 jam)
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Konfigurasi Akselerasi Hardware (KVM)
+        run: |
+          echo "Memeriksa dan mengaktifkan KVM..."
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpu-checker adb curl wget python3 python3-pip
+          
+          # Berikan izin akses penuh ke /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          
+          # Pastikan modul TUN aktif untuk VPN Android
+          sudo modprobe tun || true
+          sudo chmod 666 /dev/net/tun || true
+
+      - name: Jalankan Container Android (Docker-Android)
+        run: |
+          echo "Menjalankan Android Virtual Device..."
+          
+          docker run -d \
+            --name android-device \
+            --privileged \
+            --device /dev/kvm \
+            --device /dev/net/tun \
+            -p 6080:6080 \
+            -p 5555:5555 \
+            -e EMULATOR_DEVICE="${{ github.event.inputs.device_model }}" \
+            -e WEB_VNC=true \
+            -e WEB_AUDIO=true \
+            budtmo/docker-android:${{ github.event.inputs.android_version }}
+
+      - name: Tunggu Sistem Android Selesai Booting
+        run: |
+          echo "Menunggu sistem Android selesai booting..."
+          sleep 15
+          
+          adb connect localhost:5555 || true
+          
+          BOOT_DONE=""
+          for i in {1..40}; do
+            BOOT_DONE=$(adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')
+            if [ "$BOOT_DONE" = "1" ]; then
+              echo "Android selesai booting sempurna!"
+              break
+            fi
+            echo "Menunggu Android booting... ($i/40)"
+            sleep 5
+          done
+
+      - name: Unduh & Pasang Paket APK (10+ VPN Gratis, Browsers & Google Play)
+        run: |
+          mkdir -p /tmp/apks
+          cd /tmp/apks
+          
+          echo "=========================================================="
+          echo "Mengunduh 10+ APK VPN Gratis, Browser, dan App Store..."
+          echo "=========================================================="
+          
+          # Script Python untuk mengambil rilis APK resmi terbaru dari GitHub API & CDN
+          python3 -c "
+import urllib.request, json, os
+
+headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 10)'}
+
+def download_file(url, filename):
+    try:
+        print(f'Mengunduh {filename} dari {url}...')
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp, open(filename, 'wb') as f:
+            f.write(resp.read())
+        print(f'-> Berhasil: {filename} ({os.path.getsize(filename)} bytes)')
+    except Exception as e:
+        print(f'-> Gagal mengunduh {filename}: {e}')
+
+# 1. Unduh APK dari GitHub Releases (Otomatis versi terbaru)
+github_repos = [
+    ('ProtonVPN.apk', 'ProtonVPN/android-app'),
+    ('V2RayNG.apk', '2dust/v2rayNG'),
+    ('Tailscale.apk', 'tailscale/tailscale-android'),
+    ('NekoBox.apk', 'MatsuriDayo/NekoBoxForAndroid'),
+    ('ClashMeta.apk', 'MetaCubeX/ClashMetaForAndroid'),
+    ('SingBox.apk', 'SagerNet/sing-box'),
+    ('Hiddify.apk', 'hiddify/hiddify-app'),
+    ('Adguard.apk', 'AdguardTeam/AdguardForAndroid'),
+    ('BraveBrowser.apk', 'brave/brave-browser')
+]
+
+for filename, repo in github_repos:
+    try:
+        api_url = f'https://api.github.com/repos/{repo}/releases/latest'
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+            apks = [a['browser_download_url'] for a in data.get('assets', []) if a['name'].endswith('.apk')]
+            if apks:
+                # Prioritaskan universal atau arm64
+                target_url = apks[0]
+                for a in apks:
+                    if 'universal' in a.lower() or 'direct' in a.lower():
+                        target_url = a
+                        break
+                download_file(target_url, filename)
+    except Exception as e:
+        print(f'Error API {repo}: {e}')
+
+# 2. Unduh APK langsung dari CDN / F-Droid
+direct_downloads = {
+    'OpenVPN.apk': 'https://f-droid.org/repo/de.blinkt.openvpn_195.apk',
+    'FDroid.apk': 'https://f-droid.org/F-Droid.apk',
+    'AuroraStore.apk': 'https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v4.6.1/downloads/AuroraStore_4.6.1.apk',
+    'CromiteBrowser.apk': 'https://github.com/uazo/cromite/releases/download/v132.0.6834.83-84090b8ab9602506e7884db4a808f9f041ffce42/ChromePublic64.apk'
+}
+
+for filename, url in direct_downloads.items():
+    download_file(url, filename)
+"
+          
+          # 3. Pasang APK dari folder repo lokal jika ada (misal user menaruh apks/ninja_vpn.apk)
+          if [ -d "$GITHUB_WORKSPACE/apks" ]; then
+            echo "Menyalin APK dari folder apks/ di repositori..."
+            cp -f $GITHUB_WORKSPACE/apks/*.apk /tmp/apks/ 2>/dev/null || true
+          fi
+          
+          # 4. Unduh APK kustom jika user memasukkan link di input workflow
+          CUSTOM_URLS="${{ github.event.inputs.custom_apk_url }}"
+          if [ -n "$CUSTOM_URLS" ]; then
+            IFS=',' read -ra ADDR <<< "$CUSTOM_URLS"
+            IDX=1
+            for URL in "${ADDR[@]}"; do
+              CLEAN_URL=$(echo "$URL" | xargs)
+              if [ -n "$CLEAN_URL" ]; then
+                echo "Mengunduh APK kustom: $CLEAN_URL"
+                curl -sL "$CLEAN_URL" -o "custom_app_${IDX}.apk" || true
+                IDX=$((IDX + 1))
+              fi
+            done
+          fi
+          
+          echo "=========================================================="
+          echo "Memasang semua file APK ke sistem Android..."
+          echo "=========================================================="
+          for apk in *.apk; do
+            if [ -f "$apk" ] && [ -s "$apk" ]; then
+              echo "Memasang: $apk ..."
+              adb -s localhost:5555 install -r "$apk" || echo "Gagal memasang $apk (lewati)"
+            fi
+          done
+          echo "Selesai memasang APK!"
+
+      - name: Install & Jalankan Cloudflare Quick Tunnel
+        run: |
+          echo "Mengunduh Cloudflared..."
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
+
+          # Sambungkan Cloudflare Tunnel ke port 6080 (noVNC Android)
+          cloudflared tunnel --url http://localhost:6080 > tunnel.log 2>&1 &
+
+          # Ekstrak URL publik dari log
+          URL=""
+          for i in {1..30}; do
+            URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' tunnel.log | head -n 1)
+            if [ -n "$URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ -z "$URL" ]; then
+            echo "====================== LOG CLOUDFLARE ======================"
+            cat tunnel.log
+            echo "============================================================"
+            echo "::error::Gagal membuat Cloudflare Tunnel."
+            exit 1
+          fi
+
+          DIRECT_URL="${URL}/index.html?autoconnect=true&resize=scale"
+
+          echo "================================================================================"
+          echo "                  HP ANDROID CLOUD BERHASIL AKTIF!                             "
+          echo "================================================================================"
+          echo "Buka link di bawah ini di browser (Chrome / Edge / Firefox / Safari):"
+          echo ""
+          echo "📱 URL Layar HP Android (Auto Connect):"
+          echo "$DIRECT_URL"
+          echo ""
+          echo "================================================================================"
+
+          # Tampilkan link di GitHub Actions Summary agar bisa langsung diklik
+          echo "## 📱 HP Android Virtual Siap Digunakan!" >> $GITHUB_STEP_SUMMARY
+          echo "Klik link di bawah ini untuk membuka dan mengontrol HP Android langsung dari browser:" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **👉 [KLIK DI SINI UNTUK BUKA LAYAR HP ANDROID]($DIRECT_URL)**" >> $GITHUB_STEP_SUMMARY
+          echo "- **Model Device:** \`${{ github.event.inputs.device_model }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Versi Android:** \`${{ github.event.inputs.android_version }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🛡️ Daftar 10+ APK VPN Gratis yang Sudah Terpasang:" >> $GITHUB_STEP_SUMMARY
+          echo "1. **Proton VPN** - VPN gratis unlimited bandwidth tanpa log" >> $GITHUB_STEP_SUMMARY
+          echo "2. **OpenVPN for Android** - Client OpenVPN resmi gratis" >> $GITHUB_STEP_SUMMARY
+          echo "3. **Tailscale VPN** - Mesh VPN cepat berbasis WireGuard" >> $GITHUB_STEP_SUMMARY
+          echo "4. **V2RayNG** - Proxy & VPN serbaguna (VMess, VLESS, Shadowsocks)" >> $GITHUB_STEP_SUMMARY
+          echo "5. **NekoBox for Android** - Multi-protocol proxy client siap pakai" >> $GITHUB_STEP_SUMMARY
+          echo "6. **ClashMeta (CMFA)** - Rule-based proxy & VPN otomatis" >> $GITHUB_STEP_SUMMARY
+          echo "7. **Sing-Box (SFA)** - Universal proxy platform modern" >> $GITHUB_STEP_SUMMARY
+          echo "8. **Hiddify** - VPN multi-protokol satu klik" >> $GITHUB_STEP_SUMMARY
+          echo "9. **AdGuard** - Proteksi VPN, iklan & privasi DNS" >> $GITHUB_STEP_SUMMARY
+          echo "10. **Aurora Store** - Akses Google Play Store resmi tanpa akun Google (bisa search & 1-klik pasang Ninja VPN, Turbo VPN, dll)" >> $GITHUB_STEP_SUMMARY
+          echo "11. **F-Droid** - Katalog ribuan aplikasi Android open-source gratis" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🌐 Browser yang Tersedia:" >> $GITHUB_STEP_SUMMARY
+          echo "- **Brave Browser for Android**" >> $GITHUB_STEP_SUMMARY
+          echo "- **Cromite / Chromium for Android**" >> $GITHUB_STEP_SUMMARY
+
+      - name: Jaga Sesi HP Android Tetap Aktif
+        run: |
+          echo "HP Android sedang aktif berjalan di cloud. Runner akan tetap hidup hingga 6 jam..."
+          for i in $(seq 1 70); do
+            sleep 300
+            echo "Sesi aktif: sudah berjalan selama $((i * 5)) menit..."
+          done
