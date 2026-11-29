@@ -39,7 +39,7 @@ jobs:
         run: |
           echo "Memeriksa dan mengaktifkan KVM..."
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpu-checker adb curl wget python3 python3-pip
+          sudo apt-get install -y -qq cpu-checker adb curl wget python3
           
           # Berikan izin akses penuh ke /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -89,76 +89,76 @@ jobs:
         run: |
           mkdir -p /tmp/apks
           cd /tmp/apks
-          
+
           echo "=========================================================="
-          echo "Mengunduh 10+ APK VPN Gratis, Browser, dan App Store..."
+          echo "Menyiapkan script pengunduh APK..."
           echo "=========================================================="
-          
-          # Script Python untuk mengambil rilis APK resmi terbaru dari GitHub API & CDN
-          python3 -c "
-import urllib.request, json, os
 
-headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 10)'}
+          cat << 'EOF' > get_apks.py
+          import urllib.request, json, os
 
-def download_file(url, filename):
-    try:
-        print(f'Mengunduh {filename} dari {url}...')
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=30) as resp, open(filename, 'wb') as f:
-            f.write(resp.read())
-        print(f'-> Berhasil: {filename} ({os.path.getsize(filename)} bytes)')
-    except Exception as e:
-        print(f'-> Gagal mengunduh {filename}: {e}')
+          headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 10)'}
 
-# 1. Unduh APK dari GitHub Releases (Otomatis versi terbaru)
-github_repos = [
-    ('ProtonVPN.apk', 'ProtonVPN/android-app'),
-    ('V2RayNG.apk', '2dust/v2rayNG'),
-    ('Tailscale.apk', 'tailscale/tailscale-android'),
-    ('NekoBox.apk', 'MatsuriDayo/NekoBoxForAndroid'),
-    ('ClashMeta.apk', 'MetaCubeX/ClashMetaForAndroid'),
-    ('SingBox.apk', 'SagerNet/sing-box'),
-    ('Hiddify.apk', 'hiddify/hiddify-app'),
-    ('Adguard.apk', 'AdguardTeam/AdguardForAndroid'),
-    ('BraveBrowser.apk', 'brave/brave-browser')
-]
+          def download_file(url, filename):
+              try:
+                  print(f'Mengunduh {filename} dari {url}...')
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as resp, open(filename, 'wb') as f:
+                      f.write(resp.read())
+                  print(f'-> Berhasil: {filename} ({os.path.getsize(filename)} bytes)')
+              except Exception as e:
+                  print(f'-> Gagal mengunduh {filename}: {e}')
 
-for filename, repo in github_repos:
-    try:
-        api_url = f'https://api.github.com/repos/{repo}/releases/latest'
-        req = urllib.request.Request(api_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.load(r)
-            apks = [a['browser_download_url'] for a in data.get('assets', []) if a['name'].endswith('.apk')]
-            if apks:
-                # Prioritaskan universal atau arm64
-                target_url = apks[0]
-                for a in apks:
-                    if 'universal' in a.lower() or 'direct' in a.lower():
-                        target_url = a
-                        break
-                download_file(target_url, filename)
-    except Exception as e:
-        print(f'Error API {repo}: {e}')
+          # 1. Unduh APK dari GitHub Releases (Otomatis versi terbaru)
+          github_repos = [
+              ('ProtonVPN.apk', 'ProtonVPN/android-app'),
+              ('V2RayNG.apk', '2dust/v2rayNG'),
+              ('Tailscale.apk', 'tailscale/tailscale-android'),
+              ('NekoBox.apk', 'MatsuriDayo/NekoBoxForAndroid'),
+              ('ClashMeta.apk', 'MetaCubeX/ClashMetaForAndroid'),
+              ('SingBox.apk', 'SagerNet/sing-box'),
+              ('Hiddify.apk', 'hiddify/hiddify-app'),
+              ('Adguard.apk', 'AdguardTeam/AdguardForAndroid'),
+              ('BraveBrowser.apk', 'brave/brave-browser')
+          ]
 
-# 2. Unduh APK langsung dari CDN / F-Droid
-direct_downloads = {
-    'OpenVPN.apk': 'https://f-droid.org/repo/de.blinkt.openvpn_195.apk',
-    'FDroid.apk': 'https://f-droid.org/F-Droid.apk',
-    'AuroraStore.apk': 'https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v4.6.1/downloads/AuroraStore_4.6.1.apk',
-    'CromiteBrowser.apk': 'https://github.com/uazo/cromite/releases/download/v132.0.6834.83-84090b8ab9602506e7884db4a808f9f041ffce42/ChromePublic64.apk'
-}
+          for filename, repo in github_repos:
+              try:
+                  api_url = f'https://api.github.com/repos/{repo}/releases/latest'
+                  req = urllib.request.Request(api_url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      data = json.load(r)
+                      apks = [a['browser_download_url'] for a in data.get('assets', []) if a['name'].endswith('.apk')]
+                      if apks:
+                          target_url = apks[0]
+                          for a in apks:
+                              if 'universal' in a.lower() or 'direct' in a.lower():
+                                  target_url = a
+                                  break
+                          download_file(target_url, filename)
+              except Exception as e:
+                  print(f'Error API {repo}: {e}')
 
-for filename, url in direct_downloads.items():
-    download_file(url, filename)
-"
-          
-          # 3. Pasang APK dari folder repo lokal jika ada (misal user menaruh apks/ninja_vpn.apk)
+          # 2. Unduh APK langsung dari CDN & F-Droid
+          direct_downloads = {
+              'OpenVPN.apk': 'https://f-droid.org/repo/de.blinkt.openvpn_195.apk',
+              'FDroid.apk': 'https://f-droid.org/F-Droid.apk',
+              'AuroraStore.apk': 'https://gitlab.com/AuroraOSS/AuroraStore/-/releases/v4.6.1/downloads/AuroraStore_4.6.1.apk',
+              'CromiteBrowser.apk': 'https://github.com/uazo/cromite/releases/download/v132.0.6834.83-84090b8ab9602506e7884db4a808f9f041ffce42/ChromePublic64.apk'
+          }
+
+          for filename, url in direct_downloads.items():
+              download_file(url, filename)
+          EOF
+
+          python3 get_apks.py
+
+          # 3. Pasang APK dari folder repo lokal jika ada (misal folder ./apks/ninja_vpn.apk)
           if [ -d "$GITHUB_WORKSPACE/apks" ]; then
-            echo "Menyalin APK dari folder apks/ di repositori..."
+            echo "Menyalin APK dari folder apks/ repositori..."
             cp -f $GITHUB_WORKSPACE/apks/*.apk /tmp/apks/ 2>/dev/null || true
           fi
-          
+
           # 4. Unduh APK kustom jika user memasukkan link di input workflow
           CUSTOM_URLS="${{ github.event.inputs.custom_apk_url }}"
           if [ -n "$CUSTOM_URLS" ]; then
@@ -173,7 +173,7 @@ for filename, url in direct_downloads.items():
               fi
             done
           fi
-          
+
           echo "=========================================================="
           echo "Memasang semua file APK ke sistem Android..."
           echo "=========================================================="
